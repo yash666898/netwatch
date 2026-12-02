@@ -4,6 +4,7 @@ import re
 import shutil
 import socket
 import subprocess
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from ipaddress import ip_address, ip_network
 
 
@@ -106,12 +107,41 @@ def discover(target):
 def discover_live(target, on_host):
     """Discover hosts and call ``on_host`` as Nmap reports each live device."""
     target = validate_target(target)
+
+    # On some Windows installations Nmap's host-discovery engine can block
+    # indefinitely when its packet-capture driver is unavailable, even though
+    # the router and hosts respond to ordinary ICMP. Use a short, parallel ping
+    # sweep for local-size inventories so the dashboard continues to update.
+    if platform.system().lower() == "windows":
+        network = ip_network(target, strict=False)
+        if network.num_addresses > 1024:
+            raise NetworkToolError("Live discovery on Windows is limited to subnets of 1,024 addresses or fewer.")
+
+        def probe(address):
+            result = run_command(["ping", "-n", "1", "-w", "750", str(address)], timeout=3)
+            return str(address) if result.returncode == 0 else None
+
+        hosts = []
+        with ThreadPoolExecutor(max_workers=32) as executor:
+            futures = [executor.submit(probe, address) for address in network.hosts()]
+            for future in as_completed(futures):
+                address = future.result()
+                if address is None:
+                    continue
+                host = {"ip_address": address, "hostname": None, "mac_address": None}
+                hosts.append(host)
+                on_host(host)
+        return hosts
+
     nmap = require_nmap()
     try:
         process = subprocess.Popen(
             # -n prevents slow DNS lookups from holding up live discovery.
             # Hostnames are resolved separately by the background job.
-            [nmap, "-sn", "-T4", "-n", "-oG", "-", target],
+            # Keep local inventory scans responsive. A host which silently drops
+            # probes must not make the dashboard look stuck for several minutes.
+            [nmap, "-sn", "-T4", "-n", "--max-retries", "1", "--initial-rtt-timeout", "500ms",
+             "--max-rtt-timeout", "1000ms", "--host-timeout", "10s", "-oG", "-", target],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
         )
     except OSError as error:
