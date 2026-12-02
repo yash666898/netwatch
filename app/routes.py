@@ -1,11 +1,11 @@
 import csv
 import io
 import json
-from flask import Blueprint, Response, flash, jsonify, redirect, render_template, request, url_for
+from flask import Blueprint, Response, current_app, flash, jsonify, redirect, render_template, request, url_for
 
 from .database import get_db, log_event, now
-from .monitoring import packet_detector, run_monitoring_cycle
-from .network import NetworkToolError, discover, ping, port_scan, subnet_from_router
+from .monitoring import packet_detector, run_monitoring_cycle, start_discovery_job
+from .network import NetworkToolError, discover, infer_device_type, ping, port_scan, subnet_from_router, validate_target
 
 web = Blueprint("web", __name__)
 
@@ -33,7 +33,7 @@ def dashboard():
         "down": sum(device["status"] == "Down" for device in devices),
         "alerts": len(alerts),
     }
-    detector = packet_detector(__import__("flask").current_app)
+    detector = packet_detector(current_app._get_current_object())
     return render_template("dashboard.html", devices=devices, alerts=alerts, events=events, summary=summary, detector=detector)
 
 
@@ -49,10 +49,11 @@ def run_discovery():
         db = get_db()
         timestamp = now()
         for host in hosts:
-            db.execute("""INSERT INTO devices (ip_address, hostname, mac_address, status, last_seen, created_at)
-                VALUES (?, ?, ?, 'Up', ?, ?)
+            device_type = infer_device_type(host["ip_address"], host["hostname"])
+            db.execute("""INSERT INTO devices (ip_address, hostname, mac_address, device_type, status, last_seen, created_at)
+                VALUES (?, ?, ?, ?, 'Up', ?, ?)
                 ON CONFLICT(ip_address) DO UPDATE SET hostname=excluded.hostname, mac_address=COALESCE(excluded.mac_address, devices.mac_address), status='Up', last_seen=excluded.last_seen""",
-                (host["ip_address"], host["hostname"], host["mac_address"], timestamp, timestamp))
+                (host["ip_address"], host["hostname"], host["mac_address"], device_type, timestamp, timestamp))
         db.commit()
         log_event("Discovery", f"Discovery completed for {target}: {len(hosts)} active host(s) found.")
         flash(f"Discovery complete: {len(hosts)} active host(s) added or updated.", "success")
@@ -61,19 +62,44 @@ def run_discovery():
     return redirect(url_for("web.dashboard"))
 
 
+@web.post("/api/discovery/start")
+def start_live_discovery():
+    try:
+        require_authorization()
+        router_ip = request.form.get("router_ip", "").strip()
+        target = request.form.get("target", "").strip()
+        if router_ip:
+            target = subnet_from_router(router_ip, request.form.get("prefix_length", "24"))
+        target = validate_target(target)
+        job = start_discovery_job(current_app._get_current_object(), target)
+        return jsonify({"started": True, **job.snapshot()}), 202
+    except NetworkToolError as error:
+        return jsonify({"started": False, "error": str(error)}), 400
+
+
+@web.get("/api/discovery/status")
+def discovery_status():
+    job = current_app.extensions.get("netwatch_discovery")
+    if job is None:
+        return jsonify({"status": "idle", "found": 0, "hosts": []})
+    return jsonify(job.snapshot())
+
+
 @web.get("/api/dashboard")
 def dashboard_status():
-    rows = get_db().execute("""SELECT d.id, d.status, d.last_seen, m.checked_at, m.latency_ms,
+    rows = get_db().execute("""SELECT d.id, d.device_type, d.status, d.last_seen, m.checked_at, m.latency_ms,
                                       m.packet_loss_pct, m.reachable
                                FROM devices d
                                LEFT JOIN measurements m ON m.id = (
                                    SELECT id FROM measurements WHERE device_id = d.id ORDER BY id DESC LIMIT 1
                                )""").fetchall()
-    return jsonify({str(row["id"]): {
-        "status": row["status"], "last_seen": row["last_seen"], "checked_at": row["checked_at"],
+    devices = {str(row["id"]): {
+        "device_type": row["device_type"], "status": row["status"], "last_seen": row["last_seen"], "checked_at": row["checked_at"],
         "latency_ms": row["latency_ms"], "packet_loss_pct": row["packet_loss_pct"],
         "reachable": bool(row["reachable"]) if row["reachable"] is not None else None,
-    } for row in rows})
+    } for row in rows}
+    scheduler = current_app.extensions.get("netwatch_monitor")
+    return jsonify({"devices": devices, "next_monitor_in_seconds": scheduler.seconds_until_next_run() if scheduler else None})
 
 
 @web.post("/monitor")
@@ -138,7 +164,7 @@ def saved_scan_detail(archive_id):
 def start_packet_capture():
     try:
         require_authorization()
-        detector = packet_detector(__import__("flask").current_app)
+        detector = packet_detector(current_app._get_current_object())
         detector.start()
         log_event("Packet detection", "Optional packet-probe detection was started.")
         flash("Packet-probe detection started. On Windows, Npcap and administrator permission may be required.", "success")
@@ -149,7 +175,7 @@ def start_packet_capture():
 
 @web.post("/packet-capture/stop")
 def stop_packet_capture():
-    detector = packet_detector(__import__("flask").current_app)
+    detector = packet_detector(current_app._get_current_object())
     detector.stop()
     log_event("Packet detection", "Optional packet-probe detection was stopped.")
     flash("Packet-probe detection stopped.", "secondary")
@@ -170,6 +196,9 @@ def scan_device(device_id):
         db.execute("DELETE FROM port_scans WHERE device_id=?", (device_id,))
         db.executemany("INSERT INTO port_scans (device_id, scanned_at, port, protocol, state, service) VALUES (?, ?, ?, ?, ?, ?)",
                        [(device_id, timestamp, p["port"], p["protocol"], p["state"], p["service"]) for p in ports])
+        inferred_type = infer_device_type(device["ip_address"], device["hostname"], [p["service"] for p in ports])
+        if inferred_type != "Unknown":
+            db.execute("UPDATE devices SET device_type=? WHERE id=?", (inferred_type, device_id))
         db.commit()
         log_event("Port scan", f"Port scan completed for {device['ip_address']}: {len(ports)} open port(s).")
         flash(f"Scan complete: {len(ports)} open port(s) found on {device['ip_address']}.", "success")

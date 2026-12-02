@@ -11,6 +11,22 @@ class NetworkToolError(RuntimeError):
     pass
 
 
+def infer_device_type(ip_address, hostname=None, services=None):
+    """Return a cautious, best-effort device label from visible network clues."""
+    clues = f"{hostname or ''} {' '.join(services or [])}".lower()
+    if any(word in clues for word in ("printer", "print", "ipp", "jetdirect")):
+        return "Printer"
+    if any(word in clues for word in ("iphone", "android", "oppo", "realme", "samsung", "redmi", "pixel", "mobile")):
+        return "Mobile device"
+    if any(word in clues for word in ("laptop", "desktop", "workstation", "macbook", "windows", "microsoft-ds", "netbios")):
+        return "Computer"
+    if any(word in clues for word in ("tv", "chromecast", "roku", "firetv", "bravia", "media")):
+        return "Media device"
+    if any(word in clues for word in ("router", "gateway", "openwrt", "mikrotik")) or ip_address.endswith(".1"):
+        return "Router / gateway"
+    return "Unknown"
+
+
 def validate_target(target):
     try:
         return str(ip_network(target, strict=False))
@@ -84,6 +100,43 @@ def discover(target):
             except (socket.herror, socket.gaierror, OSError):
                 pass
         hosts.append({"ip_address": match.group(1), "hostname": hostname, "mac_address": mac.group(1) if mac else None})
+    return hosts
+
+
+def discover_live(target, on_host):
+    """Discover hosts and call ``on_host`` as Nmap reports each live device."""
+    target = validate_target(target)
+    nmap = require_nmap()
+    try:
+        process = subprocess.Popen(
+            # -n prevents slow DNS lookups from holding up live discovery.
+            # Hostnames are resolved separately by the background job.
+            [nmap, "-sn", "-T4", "-n", "-oG", "-", target],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
+        )
+    except OSError as error:
+        raise NetworkToolError(f"Unable to start the network command: {error}") from error
+
+    hosts = []
+    try:
+        for line in process.stdout:
+            if not line.startswith("Host:") or "Status: Up" not in line:
+                continue
+            match = re.match(r"Host:\s+(\S+)\s*(?:\(([^)]*)\))?", line)
+            if not match:
+                continue
+            mac = re.search(r"MAC:\s+([0-9A-F:]+)", line, re.I)
+            hostname = (match.group(2) or "").strip() or None
+            host = {"ip_address": match.group(1), "hostname": hostname, "mac_address": mac.group(1) if mac else None}
+            hosts.append(host)
+            on_host(host)
+        stderr = process.stderr.read()
+        return_code = process.wait()
+        if return_code not in (0, 1):
+            raise NetworkToolError(stderr.strip() or "Nmap discovery failed.")
+    finally:
+        if process.poll() is None:
+            process.kill()
     return hosts
 
 

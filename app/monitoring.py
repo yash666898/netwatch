@@ -1,12 +1,14 @@
 """Local monitoring and optional packet-probe detection services."""
 
 import os
+import socket
 import threading
 import time
 from collections import defaultdict, deque
 
 from .database import get_db, log_event, now
 from .network import ping
+from .network import NetworkToolError, discover_live, infer_device_type
 
 
 def run_monitoring_cycle():
@@ -54,6 +56,7 @@ class MonitorScheduler:
         self.app = app
         self.stop_event = threading.Event()
         self.thread = threading.Thread(target=self._run, name="netwatch-monitor", daemon=True)
+        self.next_run_at = time.monotonic() + app.config["MONITOR_INTERVAL_SECONDS"]
 
     def start(self):
         self.thread.start()
@@ -61,11 +64,17 @@ class MonitorScheduler:
     def _run(self):
         # Wait one interval before the first automatic cycle; manual monitoring remains immediate.
         while not self.stop_event.wait(self.app.config["MONITOR_INTERVAL_SECONDS"]):
+            self.next_run_at = 0
             with self.app.app_context():
                 try:
                     run_monitoring_cycle()
                 except Exception as error:  # keep the dashboard usable if a host command fails
                     log_event("Monitoring error", f"Automatic monitoring could not complete: {error}")
+                finally:
+                    self.next_run_at = time.monotonic() + self.app.config["MONITOR_INTERVAL_SECONDS"]
+
+    def seconds_until_next_run(self):
+        return max(0, round(self.next_run_at - time.monotonic()))
 
 
 def start_monitoring(app):
@@ -146,3 +155,79 @@ def packet_detector(app):
         detector = PacketProbeDetector(app)
         app.extensions["packet_detector"] = detector
     return detector
+
+
+class DiscoveryJob:
+    """One in-memory live discovery job for the local dashboard."""
+    def __init__(self, app, target):
+        self.app = app
+        self.target = target
+        self.started_at = now()
+        self.status = "running"
+        self.hosts = []
+        self.error = None
+        self.lock = threading.Lock()
+        self.thread = threading.Thread(target=self._run, name="netwatch-discovery", daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def snapshot(self):
+        with self.lock:
+            return {"target": self.target, "status": self.status, "found": len(self.hosts), "hosts": list(self.hosts), "error": self.error}
+
+    def _run(self):
+        with self.app.app_context():
+            try:
+                db = get_db()
+                timestamp = now()
+
+                def save_host(host):
+                    device_type = infer_device_type(host["ip_address"], host["hostname"])
+                    host["device_type"] = device_type
+                    db.execute("""INSERT INTO devices (ip_address, hostname, mac_address, device_type, status, last_seen, created_at)
+                        VALUES (?, ?, ?, ?, 'Up', ?, ?)
+                        ON CONFLICT(ip_address) DO UPDATE SET hostname=excluded.hostname,
+                        mac_address=COALESCE(excluded.mac_address, devices.mac_address),
+                        device_type=CASE WHEN excluded.device_type != 'Unknown' THEN excluded.device_type ELSE devices.device_type END,
+                        status='Up', last_seen=excluded.last_seen""",
+                        (host["ip_address"], host["hostname"], host["mac_address"], device_type, timestamp, timestamp))
+                    db.commit()
+                    with self.lock:
+                        self.hosts.append(host)
+                    # Do not delay discovery for reverse DNS. It is best-effort and
+                    # updates the saved device whenever the local network responds.
+                    threading.Thread(target=self._resolve_hostname, args=(host,), daemon=True).start()
+
+                hosts = discover_live(self.target, save_host)
+                log_event("Discovery", f"Discovery completed for {self.target}: {len(hosts)} active host(s) found.")
+                with self.lock:
+                    self.status = "complete"
+            except Exception as error:
+                with self.lock:
+                    self.status = "error"
+                    self.error = str(error)
+
+    def _resolve_hostname(self, host):
+        try:
+            hostname = socket.gethostbyaddr(host["ip_address"])[0]
+        except (socket.herror, socket.gaierror, OSError):
+            return
+        with self.app.app_context():
+            db = get_db()
+            device_type = infer_device_type(host["ip_address"], hostname)
+            db.execute("UPDATE devices SET hostname=?, device_type=CASE WHEN ? != 'Unknown' THEN ? ELSE device_type END WHERE ip_address=? AND (hostname IS NULL OR hostname='')", (hostname, device_type, device_type, host["ip_address"]))
+            db.commit()
+        with self.lock:
+            host["hostname"] = hostname
+            host["device_type"] = device_type
+
+
+def start_discovery_job(app, target):
+    current = app.extensions.get("netwatch_discovery")
+    if current is not None and current.snapshot()["status"] == "running":
+        raise NetworkToolError("A device discovery scan is already running.")
+    job = DiscoveryJob(app, target)
+    app.extensions["netwatch_discovery"] = job
+    job.start()
+    return job

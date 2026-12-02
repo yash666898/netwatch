@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS devices (
     ip_address TEXT NOT NULL UNIQUE,
     hostname TEXT,
     mac_address TEXT,
+    device_type TEXT NOT NULL DEFAULT 'Unknown',
     status TEXT NOT NULL DEFAULT 'Unknown',
     last_seen TEXT,
     created_at TEXT NOT NULL
@@ -80,6 +81,10 @@ def close_db(_error=None):
 def init_db():
     db = get_db()
     db.executescript(SCHEMA)
+    # Lightweight migration for databases created before device types existed.
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(devices)").fetchall()}
+    if "device_type" not in columns:
+        db.execute("ALTER TABLE devices ADD COLUMN device_type TEXT NOT NULL DEFAULT 'Unknown'")
     db.commit()
 
 
