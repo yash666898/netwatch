@@ -13,36 +13,41 @@ from .network import NetworkToolError, discover_live, infer_device_type
 
 def run_monitoring_cycle():
     """Ping every inventoried device and persist measurements and alerts."""
-    db = get_db()
-    devices = db.execute("SELECT * FROM devices").fetchall()
-    timestamp = now()
-    checked = 0
-    for device in devices:
-        result = ping(device["ip_address"])
-        status = "Up" if result["reachable"] else "Down"
-        db.execute(
-            "INSERT INTO measurements (device_id, checked_at, reachable, latency_ms, packet_loss_pct) VALUES (?, ?, ?, ?, ?)",
-            (device["id"], timestamp, int(result["reachable"]), result["latency_ms"], result["packet_loss_pct"]),
-        )
-        db.execute(
-            "UPDATE devices SET status=?, last_seen=? WHERE id=?",
-            (status, timestamp if result["reachable"] else device["last_seen"], device["id"]),
-        )
-        recent = db.execute(
-            "SELECT reachable FROM measurements WHERE device_id=? ORDER BY id DESC LIMIT ?",
-            (device["id"], int(__import__("flask").current_app.config["DOWN_FAILURE_THRESHOLD"])),
-        ).fetchall()
-        if len(recent) == int(__import__("flask").current_app.config["DOWN_FAILURE_THRESHOLD"]) and not any(row["reachable"] for row in recent):
-            _create_alert_once(db, device["id"], "high", "Device outage", f"{device['ip_address']} failed {len(recent)} consecutive monitoring checks.")
-        elif result["latency_ms"] is not None and result["latency_ms"] > __import__("flask").current_app.config["HIGH_LATENCY_THRESHOLD_MS"]:
-            _create_alert_once(db, device["id"], "medium", "High latency", f"{device['ip_address']} latency was {result['latency_ms']} ms (threshold: {__import__('flask').current_app.config['HIGH_LATENCY_THRESHOLD_MS']} ms).")
-        elif result["packet_loss_pct"] >= __import__("flask").current_app.config["PACKET_LOSS_THRESHOLD_PCT"]:
-            _create_alert_once(db, device["id"], "medium", "Packet loss", f"{device['ip_address']} packet loss was {result['packet_loss_pct']}% (threshold: {__import__('flask').current_app.config['PACKET_LOSS_THRESHOLD_PCT']}%).")
-        checked += 1
-    db.commit()
-    if checked:
-        log_event("Monitoring", f"Monitoring cycle completed for {checked} device(s).")
-    return checked
+    app = __import__("flask").current_app
+    # One cycle at a time prevents the manual button and scheduler from
+    # competing for the same SQLite write lock.
+    with app.extensions["netwatch_monitor_lock"]:
+        db = get_db()
+        devices = db.execute("SELECT * FROM devices").fetchall()
+        timestamp = now()
+        checked = 0
+        for device in devices:
+            result = ping(device["ip_address"])
+            status = "Up" if result["reachable"] else "Down"
+            db.execute(
+                "INSERT INTO measurements (device_id, checked_at, reachable, latency_ms, packet_loss_pct) VALUES (?, ?, ?, ?, ?)",
+                (device["id"], timestamp, int(result["reachable"]), result["latency_ms"], result["packet_loss_pct"]),
+            )
+            db.execute(
+                "UPDATE devices SET status=?, last_seen=? WHERE id=?",
+                (status, timestamp if result["reachable"] else device["last_seen"], device["id"]),
+            )
+            recent = db.execute(
+                "SELECT reachable FROM measurements WHERE device_id=? ORDER BY id DESC LIMIT ?",
+                (device["id"], int(app.config["DOWN_FAILURE_THRESHOLD"])),
+            ).fetchall()
+            if len(recent) == int(app.config["DOWN_FAILURE_THRESHOLD"]) and not any(row["reachable"] for row in recent):
+                _create_alert_once(db, device["id"], "high", "Device outage", f"{device['ip_address']} failed {len(recent)} consecutive monitoring checks.")
+            elif result["latency_ms"] is not None and result["latency_ms"] > app.config["HIGH_LATENCY_THRESHOLD_MS"]:
+                _create_alert_once(db, device["id"], "medium", "High latency", f"{device['ip_address']} latency was {result['latency_ms']} ms (threshold: {app.config['HIGH_LATENCY_THRESHOLD_MS']} ms).")
+            elif result["packet_loss_pct"] >= app.config["PACKET_LOSS_THRESHOLD_PCT"]:
+                _create_alert_once(db, device["id"], "medium", "Packet loss", f"{device['ip_address']} packet loss was {result['packet_loss_pct']}% (threshold: {app.config['PACKET_LOSS_THRESHOLD_PCT']}%).")
+            # Commit after each device. A slow ping must not keep SQLite locked.
+            db.commit()
+            checked += 1
+        if checked:
+            log_event("Monitoring", f"Monitoring cycle completed for {checked} device(s).")
+        return checked
 
 
 def _create_alert_once(db, device_id, severity, rule_name, message):

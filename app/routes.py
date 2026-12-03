@@ -143,6 +143,45 @@ def saved_scans():
     return render_template("saved_scans.html", archives=archives)
 
 
+def _vacuum_archives(db):
+    """Return unused SQLite file space after archive deletion."""
+    db.commit()
+    db.execute("VACUUM")
+
+
+@web.post("/saved-scans/delete")
+def delete_saved_scans():
+    raw_ids = request.form.getlist("archive_ids")
+    archive_ids = []
+    for value in raw_ids:
+        try:
+            archive_ids.append(int(value))
+        except ValueError:
+            continue
+    if not archive_ids:
+        flash("Choose at least one saved scan to remove.", "warning")
+        return redirect(url_for("web.saved_scans"))
+    db = get_db()
+    placeholders = ",".join("?" for _ in archive_ids)
+    db.execute(f"DELETE FROM inventory_archives WHERE id IN ({placeholders})", archive_ids)
+    removed = db.execute("SELECT changes()").fetchone()[0]
+    _vacuum_archives(db)
+    log_event("Archive cleanup", f"Removed {removed} saved network scan(s).")
+    flash(f"Removed {removed} saved scan(s) and reclaimed unused SQLite space.", "success")
+    return redirect(url_for("web.saved_scans"))
+
+
+@web.post("/saved-scans/delete-all")
+def delete_all_saved_scans():
+    db = get_db()
+    removed = db.execute("SELECT COUNT(*) FROM inventory_archives").fetchone()[0]
+    db.execute("DELETE FROM inventory_archives")
+    _vacuum_archives(db)
+    log_event("Archive cleanup", f"Removed all {removed} saved network scan(s).")
+    flash(f"Removed all {removed} saved scan(s) and reclaimed unused SQLite space.", "success")
+    return redirect(url_for("web.saved_scans"))
+
+
 @web.get("/saved-scans/<int:archive_id>")
 def saved_scan_detail(archive_id):
     archive = get_db().execute("SELECT * FROM inventory_archives WHERE id=?", (archive_id,)).fetchone()

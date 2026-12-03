@@ -23,7 +23,7 @@ NetWatch is a local Flask prototype for monitoring networks you own or are expli
    ```
 
 3. Start the application:
-
++
    ```powershell
    python run.py
    ```

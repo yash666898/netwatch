@@ -67,8 +67,14 @@ def now():
 
 def get_db():
     if "db" not in g:
-        g.db = sqlite3.connect(current_app.config["DATABASE"])
+        # WAL allows readers while a short write is in progress. The timeout and
+        # busy handler prevent normal background activity from failing instantly.
+        g.db = sqlite3.connect(current_app.config["DATABASE"], timeout=15)
         g.db.row_factory = sqlite3.Row
+        g.db.execute("PRAGMA busy_timeout = 15000")
+        g.db.execute("PRAGMA journal_mode = WAL")
+        g.db.execute("PRAGMA synchronous = NORMAL")
+        g.db.execute("PRAGMA foreign_keys = ON")
     return g.db
 
 
@@ -95,6 +101,7 @@ def log_event(event_type, message):
 
 
 def init_app(app):
+    app.extensions.setdefault("netwatch_monitor_lock", __import__("threading").RLock())
     app.teardown_appcontext(close_db)
     with app.app_context():
         init_db()
